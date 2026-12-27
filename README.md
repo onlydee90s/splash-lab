@@ -1,4 +1,4 @@
-# UNDERDOG SPLASH LAB 0.2.5 — MPC launcher app (stage 2: write + restore)
+# UNDERDOG SPLASH LAB 0.3.0GLUE--MPC launcher app (stage 2: write + restore)
 
 A launcher app for MPC OS 3.11+ (tile in the Mode menu, like Plugin Manager).
 Full-screen MAG panel, English, suite knobs (tap knob sides).
@@ -20,8 +20,7 @@ Flow:
    or in a subfolder of it (1280x800 recommended, any size is
    fill-cropped, never stretched). The FROM CARD button shows how many
    images were found; tap it to pick, tap again for the next image
-   (left side of the button = previous). The sticker/status show
-   "image 2 of 7" and the file name. The folder is rescanned on every
+   (left side of the button = previous). The sticker/status show   "image 2 of 7" and the file name. The folder is rescanned on every
    tap, so newly copied images appear without restarting. JPG (baseline + progressive,
    EXIF orientation honoured) is decoded in the app.
    Raw `.data` splash files (4,096,000 / 4,194,304 B) also load.
@@ -105,3 +104,11 @@ Splash Lab overwrites the MPC boot splash. Deleting the `splash-lab` folder
 does **not** restore the original splash: run **RESTORE ORIGINAL** in the app
 first (verified by readback), then delete the folder. Keep the `backup/`
 folder until you are sure you no longer want the original back.
+
+## 0.3.0 GLUE
+
+- New GLUE panel; presets removed.
+- Source buttons: GORILLA / TEXT ONLY / FROM SD / USB CARD.
+- GLUE knobs; centered captions.
+- No partition.txt override in the release package.
+- Release: underdog-splash-lab-launcher-0.3.0.zip (SHA-256: 2c6c0f1049f4a2c40720b5424fda12c2bca3f60e58980adb2ddee060952099a0).
