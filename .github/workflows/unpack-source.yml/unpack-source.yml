@@ -1,0 +1,50 @@
+name: unpack-source
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack 0.3.1 sources
+        run: |
+          unzip -l splash-lab-source-0.3.1.zip
+          python3 - <<'PY'
+          import zipfile, pathlib, shutil, os, stat
+          z = zipfile.ZipFile('splash-lab-source-0.3.1.zip')
+          names = [n for n in z.namelist() if not n.startswith('__MACOSX/') and not n.endswith('/.DS_Store')]
+          tops = {n.split('/')[0] for n in names if n.strip('/')}
+          strip = ''
+          if len(tops) == 1:
+              top = next(iter(tops))
+              inner = {n.split('/')[1] for n in names if n.startswith(top + '/') and len(n.split('/')) > 1 and n.split('/')[1]}
+              if inner & {'README.md', 'src', 'launcher.json', 'splash-lab.sh', 'LICENSE', 'build.sh'}:
+                  strip = top + '/'
+          print('strip prefix:', repr(strip))
+          for info in z.infolist():
+              name = info.filename
+              if name.startswith('__MACOSX/') or name.endswith('/.DS_Store'):
+                  continue
+              rel = name[len(strip):] if strip and name.startswith(strip) else name
+              if not rel or rel.startswith('.git/'):
+                  continue
+              dest = pathlib.Path(rel)
+              if name.endswith('/'):
+                  dest.mkdir(parents=True, exist_ok=True)
+                  continue
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              with z.open(info) as src, open(dest, 'wb') as out:
+                  shutil.copyfileobj(src, out)
+              mode = (info.external_attr >> 16) & 0o777
+              if mode:
+                  os.chmod(dest, mode)
+              print('wrote', rel)
+          PY
+          rm -f splash-lab-source-0.3.1.zip .github/workflows/unpack-source.yml
+          git config user.name onlydee90s
+          git config user.email onlydee90s@users.noreply.github.com
+          git add -A
+          git status --short
+          git commit -m "Splash Lab 0.3.1 sources"
+          git push
