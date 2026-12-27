@@ -1,5 +1,5 @@
-UNDERDOG SPLASH LAB 0.2.5 — stage 2 (backup + write + restore)
-Requires MPC OS 3.11 or later.
+UNDERDOG SPLASH LAB 0.3.1 — stage 2 (backup + write + restore)
+Requires MPC One+ and MPC OS 3.11 or later. Other models are refused.
 
 IMPORTANT: keep your existing backup! If you already made a backup with
 stage 1, copy the backup/ folder from the old splash-lab folder into the
@@ -16,7 +16,7 @@ new one (or just make a fresh backup in the app before writing).
 3. On the MPC: Menu > Preferences > Enhancements.
    Turn on Enable Enhancements and Launchers, accept the warning.
 4. SAVE YOUR PROJECT first. Open the Mode menu, last page (Launchers),
-   tap SPLASH LAB (gorilla tile). The MPC app closes, Splash Lab opens.
+   tap SPLASH LAB. The MPC app closes, Splash Lab opens.
 5. If "Backup found on card" - WRITE is unlocked. Otherwise tap
    BACKUP ORIGINAL and wait for "BACKUP OK - verified" (4,194,304 bytes).
 6. Pick artwork: GORILLA / TEXT ONLY / FROM SD-USB CARD. The generated
@@ -36,10 +36,3 @@ new one (or just make a fresh backup in the app before writing).
 
 Recovery splash is never touched. If anything looks wrong, RESTORE
 ORIGINAL brings the factory splash back. Send splash-lab.log if stuck.
-
-UNINSTALL: Splash Lab overwrites the MPC boot splash. Deleting the
-splash-lab folder does NOT restore the original. Run RESTORE ORIGINAL in
-the app first, then delete the folder. Keep backup/ until sure.
-
-Tested build: splash-lab-arm32 on MPC One+ (Gen 1). The arm64 (Gen 2)
-build is included but not yet hardware-tested.

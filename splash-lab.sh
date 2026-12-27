@@ -1,11 +1,11 @@
 #!/bin/sh
-# UNDERDOG SPLASH LAB 0.2.5 launcher wrapper.
+# UNDERDOG SPLASH LAB 0.3.1 launcher wrapper.
 # MPC OS 3.11 runs this script (launcher.json file32/file64) as root.
 # The card may be FAT/exFAT without exec permission, so copy the static
 # binary to /tmp, stop the MPC app, run Splash Lab, then restart MPC.
 D="${AZ0X_SCRIPT_SRCDIR:-$(cd "$(dirname "$0")" && pwd)}"
 exec >>"$D/splash-lab-launcher.log" 2>&1
-echo "SPLASH LAB 0.2.5 launcher $(date) folder=$D arch=$(uname -m)"
+echo "SPLASH LAB 0.3.1 launcher $(date) folder=$D arch=$(uname -m)"
 case "$(uname -m)" in
   aarch64|arm64) BIN=splash-lab-arm64 ;;
   *) BIN=splash-lab-arm32 ;;

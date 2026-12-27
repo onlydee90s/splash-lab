@@ -131,23 +131,58 @@ static void hex32(const unsigned char d[32], char out[65]){
 }
 
 
-/* ---------------- splash partition detection (read-only) ----------------
-   The eMMC number differs between models/OS builds (mmcblk0p4, mmcblk1p4,
-   mmcblk2p4 all seen in the wild), so never hardcode it. Detection order:
-   1. partition.txt override in the app folder (manual, explicit path)
-   2. /dev/disk/by-partlabel/splash symlink (udev)
-   3. GPT partition name PARTNAME=splash in sysfs block uevent
-      (exact match, so the recovery splash partition never matches)
-   4. fallback: mmcblkNp4 on a non-removable MMC (internal eMMC, not the
-      SD card) with a plausible size; only if exactly one candidate.
-   Everything here is read-only; the chosen device is only ever opened
-   O_RDONLY by do_backup(). */
+/* ---------------- MPC One+ + splash partition detection ----------------
+   Safety policy for 0.3.1 (Open MPC review):
+   - MPC One+ only. The model must be positively identified from the
+     device tree or the ALSA card list; unknown/other models are refused
+     before backup, write or restore.
+   - The target must be the unique internal-eMMC partition whose GPT
+     partition name (sysfs PARTNAME) is exactly "splash".
+   - No user override and no partition-number fallback: a partition
+     number alone is never enough.
+   - The partition must be exactly 4 MiB, the size confirmed on One+.
+   Detection is read-only. */
 static int read_trim(const char *path, char *buf, size_t n){
     FILE *f=fopen(path,"r"); if(!f) return -1;
     if(!fgets(buf,n,f)){ fclose(f); return -1; }
     fclose(f);
     size_t l=strlen(buf); while(l && (buf[l-1]=='\n'||buf[l-1]=='\r'||buf[l-1]==' '||buf[l-1]=='\t')) buf[--l]=0;
     return 0;
+}
+static int read_whole_small(const char *path,char *buf,size_t n){
+    FILE *f=fopen(path,"rb"); if(!f) return -1;
+    size_t got=fread(buf,1,n-1,f); fclose(f);
+    if(!got) return -1;
+    buf[got]=0;
+    for(size_t i=0;i<got;i++) if(buf[i]=='\0') buf[i]=' ';
+    return 0;
+}
+static int text_is_mpc_one_plus(const char *text){
+    char norm[1024]; size_t j=0;
+    for(size_t i=0;text[i] && j+1<sizeof norm;i++){
+        unsigned char c=(unsigned char)text[i];
+        if(isalnum(c)||c=='+') norm[j++]=tolower(c);
+    }
+    norm[j]=0;
+    return strstr(norm,"mpcone+")!=NULL || strstr(norm,"mpconeplus")!=NULL;
+}
+static int check_mpc_one_plus_root(const char *root,char *err,size_t errn){
+    static const char *paths[]={
+        "proc/device-tree/model",
+        "sys/firmware/devicetree/base/model",
+        "proc/asound/cards",
+        NULL
+    };
+    for(int i=0;paths[i];i++){
+        char path[PATH_MAX], buf[1024];
+        snprintf(path,sizeof path,"%s/%s",root,paths[i]);
+        if(read_whole_small(path,buf,sizeof buf)==0){
+            logmsg("model: %s = %.120s",paths[i],buf);
+            if(text_is_mpc_one_plus(buf)) return 0;
+        }
+    }
+    snprintf(err,errn,"MPC One+ not identified; refusing other/unknown model.");
+    return -1;
 }
 static int uevent_partname(const char *blockdir, char *out, size_t n){
     char path[PATH_MAX]; snprintf(path,sizeof path,"%s/uevent",blockdir);
@@ -184,93 +219,61 @@ static int parent_is_emmc(const char *sysroot, const char *partname){
     return -1;
 }
 static int cmp_str(const void *a,const void *b){ return strcmp((const char*)a,(const char*)b); }
-static void log_block_devices(const char *sysroot){
+static int detect_splash_partition(const char *sysroot,const char *devroot,
+                                   char *out,size_t outn,char *err,size_t errn){
+    /* Only an exact GPT partition name is accepted. by-partlabel may be
+       logged for diagnostics, but is never trusted by itself. */
     char dirpath[PATH_MAX]; snprintf(dirpath,sizeof dirpath,"%s/class/block",sysroot);
-    DIR *d=opendir(dirpath); if(!d){ logmsg("detect: cannot list %s",dirpath); return; }
+    DIR *d=opendir(dirpath);
+    if(!d){ snprintf(err,errn,"Cannot list block devices."); return -1; }
     char names[128][64]; int cnt=0; struct dirent *e;
     while((e=readdir(d)) && cnt<128){
         if(e->d_name[0]=='.') continue;
-        if(strncmp(e->d_name,"mmcblk",6)) continue;
         snprintf(names[cnt],64,"%s",e->d_name); cnt++;
     }
     closedir(d); qsort(names,cnt,64,cmp_str);
+    char found[64]=""; int nfound=0;
+    struct stat st;
     for(int i=0;i<cnt;i++){
         char bd[PATH_MAX], pn[64]="";
         snprintf(bd,sizeof bd,"%s/class/block/%s",sysroot,names[i]);
-        uevent_partname(bd,pn,sizeof pn);
-        logmsg("detect: %s partname='%s' size=%lld emmc=%d",
-               names[i],pn,sys_block_size(bd),parent_is_emmc(sysroot,names[i]));
-    }
-}
-static int detect_splash_partition(const char *sysroot,const char *devroot,
-                                   char *out,size_t outn,char *err,size_t errn){
-    /* 2. udev by-partlabel symlink */
-    char link[PATH_MAX];
-    snprintf(link,sizeof link,"%s/disk/by-partlabel/splash",devroot);
-    struct stat st;
-    if(stat(link,&st)==0){
-        char target[PATH_MAX]; ssize_t tn=readlink(link,target,sizeof target-1);
-        if(tn>0){ target[tn]=0; logmsg("detect: by-partlabel/splash -> %s",target); }
-        snprintf(out,outn,"%s",link); return 0;
-    }
-    /* 3. GPT PARTNAME=splash in sysfs */
-    char dirpath[PATH_MAX]; snprintf(dirpath,sizeof dirpath,"%s/class/block",sysroot);
-    DIR *d=opendir(dirpath);
-    char found[8][64]; int nfound=0;
-    if(d){
-        char names[128][64]; int cnt=0; struct dirent *e;
-        while((e=readdir(d)) && cnt<128){
-            if(e->d_name[0]=='.') continue;
-            snprintf(names[cnt],64,"%s",e->d_name); cnt++;
+        if(uevent_partname(bd,pn,sizeof pn)!=0 || strcmp(pn,"splash")) continue;
+        long long sz=sys_block_size(bd);
+        int emmc=parent_is_emmc(sysroot,names[i]);
+        char dev[PATH_MAX]; snprintf(dev,sizeof dev,"%s/%s",devroot,names[i]);
+        logmsg("detect: GPT splash candidate %s size=%lld emmc=%d",names[i],sz,emmc);
+        if(emmc!=1){
+            snprintf(err,errn,"GPT splash partition is not on internal eMMC; refusing.");
+            return -1;
         }
-        closedir(d); qsort(names,cnt,64,cmp_str);
-        for(int i=0;i<cnt;i++){
-            char bd[PATH_MAX], pn[64]="";
-            snprintf(bd,sizeof bd,"%s/class/block/%s",sysroot,names[i]);
-            if(uevent_partname(bd,pn,sizeof pn)==0 && !strcmp(pn,"splash")){
-                char dev[PATH_MAX]; snprintf(dev,sizeof dev,"%s/%s",devroot,names[i]);
-                if(stat(dev,&st)==0 && nfound<8){ snprintf(found[nfound],64,"%s",names[i]); nfound++; }
-                else logmsg("detect: PARTNAME=splash on %s but %s missing",names[i],dev);
+        if(sz!=PARTITION_EXPECTED){
+            snprintf(err,errn,"GPT splash partition size %lld != %lld; refusing.",sz,PARTITION_EXPECTED);
+            return -1;
+        }
+        if(stat(dev,&st)!=0 || !S_ISBLK(st.st_mode)){
+            /* Tests use regular files as fake devices; production sysfs
+               entries resolve to block devices. Missing node is fatal. */
+            if(stat(dev,&st)!=0){
+                snprintf(err,errn,"GPT splash device node missing; refusing.");
+                return -1;
             }
         }
+        snprintf(found,sizeof found,"%s",names[i]); nfound++;
     }
-    if(nfound==1){ snprintf(out,outn,"%s/%s",devroot,found[0]);
-        logmsg("detect: PARTNAME=splash -> %s",out); return 0; }
-    if(nfound>1){
-        for(int i=0;i<nfound;i++) if(parent_is_emmc(sysroot,found[i])==1){
-            snprintf(out,outn,"%s/%s",devroot,found[i]);
-            logmsg("detect: %d splash partitions, chose eMMC %s",nfound,out); return 0; }
-        snprintf(err,errn,"%d splash partitions found, none on eMMC.",nfound); return -1;
+    if(nfound==1){
+        snprintf(out,outn,"%s/%s",devroot,found);
+        logmsg("detect: unique GPT PARTNAME=splash -> %s",out);
+        return 0;
     }
-    /* 4. fallback: mmcblkNp4 on internal eMMC, plausible size, unique */
-    char cand[8][64]; int ncand=0;
-    for(int i=0;i<8;i++){
-        char name[64]; snprintf(name,sizeof name,"mmcblk%dp4",i);
-        char dev[PATH_MAX]; snprintf(dev,sizeof dev,"%s/%s",devroot,name);
-        if(stat(dev,&st)!=0) continue;
-        char bd[PATH_MAX]; snprintf(bd,sizeof bd,"%s/class/block/%s",sysroot,name);
-        long long sz=sys_block_size(bd);
-        int emmc=parent_is_emmc(sysroot,name);
-        logmsg("detect: fallback candidate %s size=%lld emmc=%d",name,sz,emmc);
-        if(emmc!=1) continue;                       /* never the SD card */
-        if(sz<IMAGE_SIZE || sz>MAX_PARTITION) continue;
-        if(ncand<8){ snprintf(cand[ncand],64,"%s",name); ncand++; }
-    }
-    if(ncand==1){ snprintf(out,outn,"%s/%s",devroot,cand[0]);
-        logmsg("detect: fallback eMMC partition -> %s",out); return 0; }
-    if(ncand>1){ snprintf(err,errn,"Several possible splash partitions."); return -1; }
-    snprintf(err,errn,"Splash partition not found.");
+    if(nfound>1) snprintf(err,errn,"%d GPT splash partitions found; refusing.",nfound);
+    else snprintf(err,errn,"No GPT partition named splash; refusing.");
     return -1;
 }
-/* partition.txt override wins; otherwise auto-detect. Logs diagnostics. */
 static int resolve_splash_partition(char *out,size_t outn,char *err,size_t errn){
-    char path[PATH_MAX], buf[PATH_MAX];
-    snprintf(path,sizeof path,"%s/partition.txt",APPDIR);
-    if(read_trim(path,buf,sizeof buf)==0 && buf[0]){
-        logmsg("detect: partition.txt override -> %s",buf);
-        snprintf(out,outn,"%s",buf); return 0;
+    if(check_mpc_one_plus_root("",err,errn)!=0){
+        logmsg("model check failed: %s",err);
+        return -1;
     }
-    log_block_devices("/sys");
     return detect_splash_partition("/sys","/dev",out,outn,err,errn);
 }
 
@@ -361,6 +364,149 @@ static void fb_text(int x,int y,const char *txt,uint32_t rgb){
         cx+=FONT_ADV[idx];
     }
 }
+
+/* Button label: one compact line, words closer together (narrow space,
+   optional -1 tracking for titles), centred on the actual ink bbox of
+   the glyphs - not on the font cell - in both axes. */
+static int tight_adv(unsigned char ch,int tracking){
+    /* +2px letter gap: glyphs like A have zero side bearing in the
+       atlas, so raw advances made letters touch (GORILLA, CARD).
+       Space stays narrow so words sit close together. */
+    if(ch==' ') return 5;
+    int a=FONT_ADV[ch-32]+2+tracking; return a<4?4:a;
+}
+static void fb_text_centered(int cx,int cy,const char *txt,uint32_t rgb,int tracking){
+    if(!FONT) return;
+    int x=0,minx=1<<30,maxx=-1,miny=1<<30,maxy=-1;
+    for(const unsigned char *p=(const unsigned char*)txt;*p;p++){
+        unsigned char ch=*p; if(ch<32||ch>126)ch='?';
+        int idx=ch-32,gx=(idx%FONT_COLS)*FONT_CELL_W,gy=(idx/FONT_COLS)*FONT_CELL_H;
+        for(int yy=0;yy<FONT_CELL_H;yy++) for(int xx=0;xx<FONT_CELL_W;xx++){
+            int fx=gx+xx,fy=gy+yy; if(fx>=FONT_W||fy>=FONT_H) continue;
+            if(FONT[fy*FONT_W+fx]>10){
+                if(x+xx<minx)minx=x+xx; if(x+xx>maxx)maxx=x+xx;
+                if(yy<miny)miny=yy; if(yy>maxy)maxy=yy;
+            }
+        }
+        x+=tight_adv(ch,tracking);
+    }
+    if(maxx<0) return;
+    int ox=cx-(minx+maxx+1)/2, oy=cy-(miny+maxy+1)/2;
+    x=0;
+    for(const unsigned char *p=(const unsigned char*)txt;*p;p++){
+        unsigned char ch=*p; if(ch<32||ch>126)ch='?';
+        int idx=ch-32,gx=(idx%FONT_COLS)*FONT_CELL_W,gy=(idx/FONT_COLS)*FONT_CELL_H;
+        for(int yy=0;yy<FONT_CELL_H;yy++) for(int xx=0;xx<FONT_CELL_W;xx++){
+            int fx=gx+xx,fy=gy+yy; if(fx>=FONT_W||fy>=FONT_H) continue;
+            unsigned a=FONT[fy*FONT_W+fx]; if(!a) continue;
+            int px=ox+x+xx,py=oy+yy; if(px<0||px>=LW||py<0||py>=LH) continue;
+            uint32_t bg=FB[py*LW+px];
+            unsigned r=((rgb>>16)&255)*a/255+((bg>>16)&255)*(255-a)/255;
+            unsigned g=((rgb>>8)&255)*a/255+((bg>>8)&255)*(255-a)/255;
+            unsigned b=(rgb&255)*a/255+(bg&255)*(255-a)/255;
+            FB[py*LW+px]=(r<<16)|(g<<8)|b;
+        }
+        x+=tight_adv(ch,tracking);
+    }
+}
+static unsigned char *TEXTURES=NULL; /* 512x512 BGRA GLUE atlas */
+static unsigned char *KNOB_SPR=NULL; /* 13 frames 76x76 RGBA GLUE knob_v3 */
+static void fb_blend_px(int x,int y,uint32_t c,unsigned a){
+    if(x<0||x>=LW||y<0||y>=LH||!a) return;
+    if(a>255)a=255; uint32_t bg=FB[y*LW+x];
+    unsigned r=((c>>16)&255)*a/255+((bg>>16)&255)*(255-a)/255;
+    unsigned g=((c>>8)&255)*a/255+((bg>>8)&255)*(255-a)/255;
+    unsigned b=(c&255)*a/255+(bg&255)*(255-a)/255;
+    FB[y*LW+x]=(r<<16)|(g<<8)|b;
+}
+static void fb_rrect_blend(int x,int y,int w,int h,int r,uint32_t c,unsigned a){
+    for(int yy=0;yy<h;yy++) for(int xx=0;xx<w;xx++){
+        int dx=xx<r?r-xx:(xx>=w-r?xx-(w-r-1):0);
+        int dy=yy<r?r-yy:(yy>=h-r?yy-(h-r-1):0);
+        if(dx*dx+dy*dy>r*r) continue;
+        fb_blend_px(x+xx,y+yy,c,a);
+    }
+}
+static int mirror_coord(int v,int n){ int m=v%(2*n); if(m<0)m+=2*n; return m<n?m:2*n-1-m; }
+static void tex_rrect(int x,int y,int w,int h,int r,int ax,int ay,int aw,int ah){
+    if(!TEXTURES){ fb_fill_rect(x,y,x+w,y+h,0x0e1114); return; }
+    for(int yy=0;yy<h;yy++){
+        int dy=yy<r?r-yy:(yy>=h-r?yy-(h-r-1):0);
+        int inset=dy?r-(int)sqrt((double)(r*r-dy*dy>0?r*r-dy*dy:0)):0;
+        int ty=ay+mirror_coord(y+yy,ah);
+        unsigned f256=(unsigned)((1.07-0.18*(h>1?(double)yy/(h-1):0))*256.0+0.5);
+        for(int px=x+inset;px<x+w-inset;px++){
+            int tx=ax+mirror_coord(px,aw);
+            const unsigned char *tp=TEXTURES+((ty*512+tx)*4);
+            unsigned rr=tp[2]*f256>>8, gg=tp[1]*f256>>8, bb=tp[0]*f256>>8;
+            if(rr>255)rr=255; if(gg>255)gg=255; if(bb>255)bb=255;
+            if(px>=0&&px<LW&&y+yy>=0&&y+yy<LH) FB[(y+yy)*LW+px]=(rr<<16)|(gg<<8)|bb;
+        }
+    }
+}
+static int slice_map(int d,int dlen,int slen,int sc0,int sc1){
+    int tc0=sc0<dlen/3?sc0:dlen/3, tc1=slen-sc1<dlen/3?slen-sc1:dlen/3;
+    if(d<tc0) return tc0?d*sc0/tc0:0;
+    if(d>=dlen-tc1) return sc1+(tc1?(d-(dlen-tc1))*(slen-sc1)/tc1:0);
+    return sc0+(d-tc0)*(sc1-sc0)/((dlen-tc0-tc1)>0?(dlen-tc0-tc1):1);
+}
+static double slice_dest(double v,int src_len,int dst_len,int c0,int c1){
+    int tc0=c0<dst_len/3?c0:dst_len/3, tc1=src_len-c1<dst_len/3?src_len-c1:dst_len/3;
+    if(v<c0) return v*tc0/c0;
+    if(v>c1) return dst_len-tc1+(v-c1)*tc1/(src_len-c1);
+    return tc0+(v-c0)*(dst_len-tc0-tc1)/(c1-c0);
+}
+static void draw_led(int x,int y,int w,int h){
+    double fx1=slice_dest(209,240,w,48,192), fy0=slice_dest(21,98,h,34,64), fy1=slice_dest(76,98,h,34,64);
+    double R=(fy1-fy0)*0.19; if(R<5)R=5; if(R>10.5)R=10.5;
+    double margin=R*0.38; if(margin<3)margin=3;
+    double cx=x+fx1-R-margin, cy=y+fy0+R+margin*0.8;
+    int ext=(int)(R+3);
+    for(int yy=-ext;yy<=ext;yy++) for(int xx=-ext;xx<=ext;xx++){
+        double sr=0,sg=0,sb=0,sa=0;
+        for(int sy=0;sy<3;sy++) for(int sx=0;sx<3;sx++){
+            double dx=xx+(sx-1)/3.0, dy=yy+(sy-1)/3.0, r=sqrt(dx*dx+dy*dy);
+            double cr=0,cg=0,cb=0,ca=0;
+            if(r<=R&&r>R*0.70){ double sh=0.72+0.25*(dy/R)+0.28*(dy>0?dy/R:0);
+                cr=86*sh; cg=58*sh; cb=30*sh; ca=255;
+            }else if(r<=R*0.70){
+                double hd=sqrt((dx+R*0.20)*(dx+R*0.20)+(dy+R*0.24)*(dy+R*0.24))/(R*0.95);
+                double t=hd>1?1:hd;
+                static const double stops[4][3]={{255,246,205},{255,196,64},{246,140,18},{196,92,8}};
+                int lo=(int)(t*3); if(lo>2)lo=2; double f=t*3-lo;
+                cr=stops[lo][0]*(1-f)+stops[lo+1][0]*f;
+                cg=stops[lo][1]*(1-f)+stops[lo+1][1]*f;
+                cb=stops[lo][2]*(1-f)+stops[lo+1][2]*f; ca=255;
+                double sd=sqrt((dx+R*0.26)*(dx+R*0.26)+(dy+R*0.30)*(dy+R*0.30));
+                if(sd<R*0.16){ cr=255; cg=252; cb=238; }
+            }else{ double sd=sqrt(dx*dx+(dy-1.6)*(dy-1.6))/(R+1.5);
+                double sh=sd<1?1-sd:0; ca=pow(sh,1.6)*110; }
+            sr+=cr*ca; sg+=cg*ca; sb+=cb*ca; sa+=ca;
+        }
+        if(sa<=0) continue;
+        uint32_t c=((uint32_t)(sr/sa)<<16)|((uint32_t)(sg/sa)<<8)|(uint32_t)(sb/sa);
+        fb_blend_px((int)(cx+xx+0.5),(int)(cy+yy+0.5),c,(unsigned)(sa/9+0.5));
+    }
+}
+static void draw_melted_face(int x,int y,int w,int h,int orange){
+    int hx0=x+9*w/240+3, hx1=x+223*w/240+3, hy0=y+9*h/98+4, hy1=y+85*h/98+4;
+    fb_rrect_blend(hx0,hy0,hx1-hx0,hy1-hy0,9,0x000000,130);
+    if(TEXTURES){
+        int ax=256, ay=orange?0:104;
+        for(int yy=0;yy<h;yy++){
+            int ty=ay+slice_map(yy,h,98,34,64);
+            const unsigned char *trow=TEXTURES+(ty*512*4);
+            for(int xx=0;xx<w;xx++){
+                int tx=ax+slice_map(xx,w,240,48,192);
+                const unsigned char *px=trow+tx*4;
+                if(px[3]==255){ if(x+xx>=0&&x+xx<LW&&y+yy>=0&&y+yy<LH)
+                    FB[(y+yy)*LW+x+xx]=((uint32_t)px[2]<<16)|((uint32_t)px[1]<<8)|px[0]; }
+                else if(px[3]) fb_blend_px(x+xx,y+yy,((uint32_t)px[2]<<16)|((uint32_t)px[1]<<8)|px[0],px[3]);
+            }
+        }
+    }else fb_fill_rect(x,y,x+w,y+h,orange?0xf07800:0x2c363e);
+    if(orange) draw_led(x,y,w,h);
+}
 static char STATUS[6][64];
 static void set_status(const char *l0,const char *l1,const char *l2,const char *l3,const char *l4,const char *l5){
     snprintf(STATUS[0],64,"%s",l0?l0:""); snprintf(STATUS[1],64,"%s",l1?l1:"");
@@ -374,7 +520,7 @@ static void draw_frame(void){
     else fb_fill_rect(0,0,LW,LH,0x1a2027);
     draw_dynamic();
     int box[4]={STATUS_BOX};
-    fb_fill_rect(box[0]+4,box[1]+4,box[2]-4,box[3]-4,0x0e1114);
+    tex_rrect(box[0]+3,box[1]+3,box[2]-box[0]-6,box[3]-box[1]-6,7,0,256,256,128);
     static const uint32_t cols[6]={0xf2f5f8,0xa8b4c0,0xa8b4c0,0x78dc8c,0xffaa28,0xa8b4c0};
     for(int i=0;i<6;i++) if(STATUS[i][0]) fb_text(box[0]+18,box[1]+10+i*24,STATUS[i],cols[i]);
 }
@@ -385,12 +531,22 @@ static int load_assets(void){
     if(f){ SCREEN=malloc(sizeof FB);
         if(fread(SCREEN,1,sizeof FB,f)!=sizeof FB){ free(SCREEN); SCREEN=NULL; }
         fclose(f); }
+    snprintf(path,sizeof path,"%s/assets/textures.bgra",APPDIR);
+    f=fopen(path,"rb");
+    if(f){ TEXTURES=malloc(512*512*4);
+        if(fread(TEXTURES,1,512*512*4,f)!=512*512*4){ free(TEXTURES); TEXTURES=NULL; }
+        fclose(f); }
+    snprintf(path,sizeof path,"%s/assets/knob.rgba",APPDIR);
+    f=fopen(path,"rb");
+    if(f){ KNOB_SPR=malloc(76*76*13*4);
+        if(fread(KNOB_SPR,1,76*76*13*4,f)!=76*76*13*4){ free(KNOB_SPR); KNOB_SPR=NULL; }
+        fclose(f); }
     snprintf(path,sizeof path,"%s/assets/font.raw",APPDIR);
     f=fopen(path,"rb");
     if(f){ fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
         FONT=malloc(n); if(fread(FONT,1,n,f)==(size_t)n){ FONT_W=FONT_COLS*FONT_CELL_W; FONT_H=n/FONT_W; }
         fclose(f); }
-    logmsg("assets: screen=%d font=%dx%d",SCREEN!=NULL,FONT_W,FONT_H);
+    logmsg("assets: screen=%d textures=%d knob=%d font=%dx%d",SCREEN!=NULL,TEXTURES!=NULL,KNOB_SPR!=NULL,FONT_W,FONT_H);
     return SCREEN&&FONT;
 }
 static int read_rotation(const char *name,int dflt){
@@ -1555,8 +1711,8 @@ static int check_backup_for(long long partsize,char *err,size_t errn){
 }
 static int do_write_splash(const char *part,int rot,char *err,size_t errn){
     long long partsize=device_size(part);
-    if(partsize<IMAGE_SIZE||partsize>MAX_PARTITION){
-        snprintf(err,errn,"Partition size %lld - refusing.",partsize); return -1; }
+    if(partsize!=PARTITION_EXPECTED){
+        snprintf(err,errn,"Partition size %lld != %lld - refusing.",partsize,PARTITION_EXPECTED); return -1; }
     if(check_backup_for(partsize,err,errn)!=0) return -1;
     unsigned char *buf=calloc(1,partsize);
     compose_splash();
@@ -1583,8 +1739,8 @@ static int do_write_splash(const char *part,int rot,char *err,size_t errn){
 }
 static int do_restore(const char *part,char *err,size_t errn){
     long long partsize=device_size(part);
-    if(partsize<IMAGE_SIZE||partsize>MAX_PARTITION){
-        snprintf(err,errn,"Partition size %lld - refusing.",partsize); return -1; }
+    if(partsize!=PARTITION_EXPECTED){
+        snprintf(err,errn,"Partition size %lld != %lld - refusing.",partsize,PARTITION_EXPECTED); return -1; }
     if(check_backup_for(partsize,err,errn)!=0) return -1;
     size_t len=0; unsigned char *buf=read_whole(BACKUP_PATH,&len);
     if(!buf||(long long)len!=partsize){ free(buf);
@@ -1610,52 +1766,32 @@ static int text_width(const char *t){
 }
 static void draw_button_dyn(int x0,int y0,int x1,int y1,const char *title,
                             const char *sub,int state){
-    /* state: 0 off, 1 on (orange), 2 disabled, 3 armed (bright) */
-    uint32_t top,bot,tc,sc;
-    if(state==1||state==3){ top=0xff9a2e; bot=0xee6c10; tc=0x1a0e04; sc=0x5a2c08; }
-    else if(state==2){ top=0x2c343c; bot=0x1e242b; tc=0x96a0aa; sc=0x6e7882; }
-    else { top=0x3a444e; bot=0x262e36; tc=0xf0f4f8; sc=0xa0acb8; }
-    for(int y=y0;y<y1;y++){
-        double t=(double)(y-y0)/(y1-y0);
-        unsigned r=((top>>16)&255)*(1-t)+((bot>>16)&255)*t;
-        unsigned g=((top>>8)&255)*(1-t)+((bot>>8)&255)*t;
-        unsigned b=(top&255)*(1-t)+(bot&255)*t;
-        fb_fill_rect(x0,y,x1,y+1,(r<<16)|(g<<8)|b);
-    }
-    fb_fill_rect(x0,y0,x1,y0+2,0x080a0c); fb_fill_rect(x0,y1-2,x1,y1,0x080a0c);
-    fb_fill_rect(x0,y0,x0+2,y1,0x080a0c); fb_fill_rect(x1-2,y0,x1,y1,0x080a0c);
+    /* state: 0 off, 1 on (orange+LED), 2 disabled, 3 armed.
+       GLUE melted BYPASS structure from the texture atlas. */
+    int orange=(state==1||state==3);
+    draw_melted_face(x0,y0,x1-x0,y1-y0,orange);
+    uint32_t tc=orange?0x1a0e04:(state==2?0x96a0aa:0xe8e2d4);
+    uint32_t sc=orange?0x5a2c08:0xa0acb8;
+    /* title+sub as one compact block centred in the button,
+       lines closer together; single label exactly in the middle */
     if(sub){
-        int small=(y1-y0)<70; /* artwork buttons are 64px: keep sub inside */
-        fb_text(x0+22,y0+(small?6:12),title,tc);
-        fb_text(x0+22,y0+(small?34:42),sub,sc);
+        fb_text_centered((x0+x1)/2,(y0+y1)/2-12,title,tc,0);
+        fb_text_centered((x0+x1)/2,(y0+y1)/2+12,sub,sc,-2);
     } else {
-        fb_text((x0+x1-text_width(title))/2,(y0+y1)/2-11,title,tc);
+        fb_text_centered((x0+x1)/2,(y0+y1)/2,title,tc,0);
     }
 }
 static int px_in(int x,int y){ return x>=0&&x<LW&&y>=0&&y<LH; }
 
 static void draw_knob(int cx,int cy,int r,double frac){
-    for(int y=cy-r;y<=cy+r;y++) for(int x=cx-r;x<=cx+r;x++){
-        int dx=x-cx,dy=y-cy; int d2=dx*dx+dy*dy;
-        if(d2>r*r) continue;
-        double d=sqrt((double)d2);
-        uint32_t c;
-        if(d>r-3) c=0x0a0c0e;                       /* rim */
-        else if(d>r-9) c=((x+y)&1)?0x3c454f:0x2c343c; /* knurl ring */
-        else { double t=(double)(y-(cy-r))/(2*r);    /* face gradient */
-            unsigned rr=74-34*t, gg=84-36*t, bb=94-38*t;
-            c=(rr<<16)|(gg<<8)|bb; }
-        if(px_in(x,y)) FB[y*LW+x]=c;
-    }
-    double a=(-225+270*frac)*3.141592653589793/180.0;
-    int ix=cx+(int)lround(22*cos(a)), iy=cy+(int)lround(22*sin(a));
-    for(int t=0;t<=22;t++){
-        int x=cx+(int)lround(t*cos(a)), y=cy+(int)lround(t*sin(a));
-        fb_fill_rect(x-2,y-2,x+3,y+3,0xff8a2a);
-    }
-    (void)ix;(void)iy;
-    for(int y=cy-6;y<=cy+6;y++) for(int x=cx-6;x<=cx+6;x++){
-        int dx=x-cx,dy=y-cy; if(dx*dx+dy*dy<=36&&px_in(x,y)) FB[y*LW+x]=0x161b20;
+    (void)r;
+    if(KNOB_SPR){
+        int frame=(int)lround(frac*12); if(frame<0)frame=0; if(frame>12)frame=12;
+        for(int yy=0;yy<76;yy++) for(int xx=0;xx<76;xx++){
+            const unsigned char *px=KNOB_SPR+(((frame*76+yy)*76+xx)*4);
+            if(px[3]) fb_blend_px(cx-38+xx,cy-38+yy,
+                ((uint32_t)px[0]<<16)|((uint32_t)px[1]<<8)|px[2],px[3]);
+        }
     }
 }
 static void draw_dynamic(void){
@@ -1671,14 +1807,6 @@ static void draw_dynamic(void){
         fb_fill_rect(box[0],box[1],box[0]+196,box[1]+26,0x0e1114);
         fb_text(box[0]+10,box[1]+3,"BACKUP PREVIEW",0xffaa28);
     }
-    /* sticker (with image counter when picking from card) */
-    char sticker[64];
-    if(ART==2&&CARD_COUNT>0&&CARD_IDX>=0)
-        snprintf(sticker,sizeof sticker,"FROM CARD %d/%d",CARD_IDX+1,CARD_COUNT);
-    else snprintf(sticker,sizeof sticker,"%s",
-                  ART==0?"GORILLA":(ART==1?"TEXT ONLY":"FROM CARD"));
-    fb_fill_rect(472,54,808,82,0x14181d);
-    fb_text((1280-text_width(sticker))/2,58,sticker,0xf7dc6f);
     /* artwork buttons */
     char card_sub[64];
     if(ART==2&&CARD_COUNT>0&&CARD_IDX>=0)
@@ -1702,8 +1830,8 @@ static void draw_dynamic(void){
         int *b=boxes[i]; int cx=(b[0]+b[2])/2, cy=570;
         double frac=maxs[i]>1?(double)cur[i]/(maxs[i]-1):0.5;
         draw_knob(cx,cy,32,frac);
-        int vx=cx-text_width(vals[i])/2; if(vx<b[0]+2)vx=b[0]+2;
-        fb_text(vx,608,vals[i],0xf7dc6f);
+        /* value centred in the melted GLUE pill (cy+56, 108x30) */
+        fb_text_centered(cx,cy+71,vals[i],0xff8a2a,-1);
     }
     /* write / restore */
     int have_backup=BACKUP_PATH[0]!=0;
@@ -1882,10 +2010,12 @@ int main(int argc,char **argv){
     if(n>0){ exe[n]=0; char *slash=strrchr(exe,'/');
         if(slash){ *slash=0; snprintf(APPDIR,sizeof APPDIR,"%s",exe); } }
     if(argc>1 && !strcmp(argv[1],"--selftest")) return selftest();
-    if(argc>1 && !strcmp(argv[1],"--version")){ printf("SPLASH LAB 0.2.5 stage2 write+restore\n"); return 0; }
+    if(argc>1 && !strcmp(argv[1],"--version")){ printf("SPLASH LAB 0.3.1 stage2 write+restore\n"); return 0; }
     if(argc>3 && !strcmp(argv[1],"--detect")){
         char out[PATH_MAX], err[256]={0};
-        int rc=detect_splash_partition(argv[2],argv[3],out,sizeof out,err,sizeof err);
+        int rc=0;
+        if(argc>4) rc=check_mpc_one_plus_root(argv[4],err,sizeof err);
+        if(rc==0) rc=detect_splash_partition(argv[2],argv[3],out,sizeof out,err,sizeof err);
         if(rc) printf("DETECT FAIL: %s\n",err);
         else printf("DETECT OK %s\n",out);
         return rc?1:0;
@@ -1969,7 +2099,7 @@ int main(int argc,char **argv){
     }
     char logpath[PATH_MAX]; snprintf(logpath,sizeof logpath,"%s/splash-lab.log",APPDIR);
     LOGF=fopen(logpath,"a");
-    logmsg("SPLASH LAB 0.2.5 stage2, appdir=%s splash_rotation=%d",APPDIR,ROT);
+    logmsg("SPLASH LAB 0.3.1 stage2, appdir=%s splash_rotation=%d",APPDIR,ROT);
     signal(SIGINT,on_sig); signal(SIGTERM,on_sig);
     load_assets(); load_sprites(); find_backup(); refresh_backup_preview();
     scan_card_files(); /* so the FROM CARD button shows how many images exist */

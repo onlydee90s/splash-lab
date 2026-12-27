@@ -8,9 +8,9 @@ import numpy as np, os, json
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = 2
 W, H = 1280 * S, 800 * S
-GLUE = os.environ.get('SPLASH_LAB_GLUE_ART', os.path.join(ROOT,'art-src'))
-FONTS = os.environ.get('SPLASH_LAB_FONTS', os.path.join(ROOT,'tools/fonts'))
-SRC = os.environ.get('SPLASH_LAB_LOGO_SRC', os.path.join(ROOT,'art-src'))
+GLUE = '/home/hatch/workspace/mpc-eq8/mpc-plugin-builder-sdk-main/plugins/GLUE'
+FONTS = '/home/hatch/workspace/mpc-eq8/mpc-plugin-builder-sdk-main/tools/fonts'
+SRC = '/home/hatch/workspace/proactivity/splash-mag-v3-en-src'
 BLACK='TitilliumWeb-Black.ttf'; BOLD='TitilliumWeb-Bold.ttf'
 SEMI='TitilliumWeb-SemiBold.ttf'; REG='TitilliumWeb-Regular.ttf'
 def font(n,s): return ImageFont.truetype(os.path.join(FONTS,n), int(s*S))
@@ -39,7 +39,8 @@ logo=Image.open(f'{SRC}/02_logo_splash_lab.png').convert('RGBA')
 lw=238; lh=int(lw*logo.height/logo.width)
 canvas.alpha_composite(logo.resize((lw*S,lh*S),Image.LANCZOS),(56*S,24*S))
 # sticker
-st=Image.open(f'{GLUE}/skins/preset_sticker.png').convert('RGBA')
+# sticker vendored in assets/ (GLUE skins no longer carry preset_sticker.png)
+st=Image.open(f'{ROOT}/assets/preset_sticker.png').convert('RGBA')
 sw=440; sh=int(sw*st.height/st.width); sx,sy=420,34
 canvas.alpha_composite(st.resize((sw*S,sh*S),Image.LANCZOS),(sx*S,sy*S))
 d=ImageDraw.Draw(canvas)
@@ -94,7 +95,7 @@ sd=ImageDraw.Draw(splash)
 for yy in range(6,splash.height//S,13):
     for xx in range(6+(yy//13%2)*6,splash.width//S,13):
         sd.ellipse([xx*S-2,yy*S-2,xx*S+2,yy*S+2],fill=(52,42,36,255))
-gor=Image.open(os.path.join(ROOT,'assets/gorilla.png')).convert('RGBA')
+gor=Image.open('/home/hatch/workspace/underdog-splash-lab/assets/gorilla.png').convert('RGBA')
 gh=232; gor_r=gor.resize((int(gh*gor.width/gor.height)*S,gh*S),Image.LANCZOS)
 splash.alpha_composite(gor_r,((splash.width-gor_r.width)//2,8*S))
 txt=Image.new('RGBA',splash.size,(0,0,0,0)); td=ImageDraw.Draw(txt)
@@ -133,7 +134,7 @@ d.text((924*S,644*S),'Save your project before',font=font(REG,15),fill=(168,180,
 d.text((924*S,668*S),'opening Splash Lab.',font=font(REG,15),fill=(168,180,192,255))
 
 tracked(d,(640,726),'UNDERDOG',font(BLACK,18),(255,122,26),3,'ma')
-tracked(d,(1240,726),'v0.2.5 STAGE 2',font(SEMI,13),(190,200,210),1,'ra')
+tracked(d,(1240,726),'v0.2.6 STAGE 2',font(SEMI,13),(190,200,210),1,'ra')
 tracked(d,(40,726),'BACKUP FIRST - WRITE ASKS TWICE - RECOVERY UNTOUCHED',font(SEMI,13),(150,162,176),1)
 
 out=canvas.resize((1280,800),Image.LANCZOS).convert('RGB')
@@ -151,30 +152,34 @@ with open(f'{ROOT}/src/layout.h','w') as f:
     f.write(f'#define STATUS_BOX {STATUS[0]},{STATUS[1]},{STATUS[2]},{STATUS[3]}\n')
 
 # font atlas: Titillium SemiBold 19px, ASCII 32..126, grayscale + metrics
+# glyphs isolated per cell (tools/make_font.py): a wide glyph (@, M, W)
+# must never bleed into the next cell - that was the A artifact
 FS=19; fnt=ImageFont.truetype(os.path.join(FONTS,SEMI),FS)
-chars=list(range(32,127)); cell_w,cell_h=16,26; cols=16; rows=(len(chars)+cols-1)//cols
-atlas=Image.new('L',(cols*cell_w,rows*cell_h),0); ad=ImageDraw.Draw(atlas); adv=[]
+chars=list(range(32,127)); cell_w,cell_h=20,26; cols=16; rows=(len(chars)+cols-1)//cols
+atlas=Image.new('L',(cols*cell_w,rows*cell_h),0); adv=[]
 for i,c in enumerate(chars):
-    x,y=(i%cols)*cell_w,(i//cols)*cell_h
-    ad.text((x,y),chr(c),font=fnt,fill=255)
-    adv.append(int(round(ad.textlength(chr(c),font=fnt))))
+    glyph=Image.new('L',(cell_w,cell_h),0); gd=ImageDraw.Draw(glyph)
+    gd.text((0,0),chr(c),font=fnt,fill=255)
+    atlas.paste(glyph,((i%cols)*cell_w,(i//cols)*cell_h))
+    adv.append(int(round(gd.textlength(chr(c),font=fnt))))
 atlas.save(f'{ROOT}/assets/font.png')
 np.asarray(atlas).astype(np.uint8).tofile(f'{ROOT}/assets/font.raw')
 with open(f'{ROOT}/src/font.h','w') as f:
     f.write(f'/* generated */\n#pragma once\n#define FONT_CELL_W {cell_w}\n#define FONT_CELL_H {cell_h}\n#define FONT_COLS {cols}\n')
     f.write('static const unsigned char FONT_ADV[95]={'+','.join(map(str,adv))+'};\n')
 
-# tile icon 256x256: user's gorilla artwork full-bleed, face filling the
-# whole tile (0.1.4: bigger icon — no padding, no dotted slate, no frame
-# eating space). Square crop keeps both headphone cups; uniform scale.
-art=Image.open(os.path.join(ROOT,'assets/icon.png')).convert('RGB')
+# tile icon 256x256: SPLASH LAB icon (0.2.6) full-bleed — no padding,
+# no frame. Source is square 1024x1024, uniform scale, never stretched.
+ICON_SRC='/home/hatch/workspace/underdog-icons-preview/icons/splash-lab-1024.png'
+art=Image.open(ICON_SRC).convert('RGB')
+assert art.width==art.height, art.size
 icon=art.resize((256,256),Image.LANCZOS)
 icon.save(f'{ROOT}/assets/icon.png')
 icon.save(f'{ROOT}/button.png')
 print('screen/icon/font/layout written', HIT)
 
 # --- stage 2 sprites for C composition: gorilla + text, raw RGBA ---
-gor_src=Image.open(os.path.join(ROOT,'assets/gorilla.png')).convert('RGBA')
+gor_src=Image.open('/home/hatch/workspace/underdog-splash-lab/assets/gorilla.png').convert('RGBA')
 gor_src.save(f'{ROOT}/assets/gorilla.png')
 np.asarray(gor_src).astype(np.uint8).tofile(f'{ROOT}/assets/gorilla.rgba')
 def text_sprite(text,fname):

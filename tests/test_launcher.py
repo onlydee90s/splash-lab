@@ -10,7 +10,7 @@ def check(name, cond):
 r = subprocess.run([BIN, '--selftest'], capture_output=True, text=True)
 check('selftest (sha256/rot270 screen+touch/hitboxes)', r.returncode == 0 and 'PASS' in r.stdout)
 r = subprocess.run([BIN, '--version'], capture_output=True, text=True)
-check('version 0.2.5', '0.2.5' in r.stdout)
+check('version 0.3.1', '0.3.1' in r.stdout)
 
 with tempfile.TemporaryDirectory() as td:
     src = os.path.join(td, 'fake-splash.data')
@@ -40,7 +40,8 @@ src_c = open(os.path.join(ROOT, 'src/main.c')).read()
 check('partition opened read-only', 'open(src,O_RDONLY)' in src_c)
 check('no hardcoded partition device', '"/dev/mmcblk' not in src_c)
 check('recovery refused by name', 'recoverysplash' in src_c and 'Refusing: that is the recovery' in src_c)
-check('detection by PARTNAME + by-partlabel', 'PARTNAME=' in src_c and 'by-partlabel/splash' in src_c)
+check('detection exact GPT PARTNAME only', 'PARTNAME=' in src_c and 'partition.txt' not in src_c and 'mmcblk%dp4' not in src_c)
+check('MPC One+ model check', 'check_mpc_one_plus_root' in src_c and 'MPC One+ not identified' in src_c)
 check('block size ioctl header+fallback (size -1 fix)', '#include <linux/fs.h>' in src_c and 'device_size_fd' in src_c and '/sys/class/block/%s/size' in src_c)
 check('default splash rotation 270 (90 booted upside down)', '#define DEFAULT_SPLASH_ROT 270' in src_c and 'ROT=DEFAULT_SPLASH_ROT' in src_c)
 check('knobs drawn + tap sides', 'draw_knob' in src_c and 'TAP KNOB SIDES' in open(os.path.join(ROOT,'tools/make_assets.py')).read())
@@ -65,29 +66,44 @@ def detect(sysroot, devroot):
     return subprocess.run([BIN,'--detect',sysroot,devroot],capture_output=True,text=True)
 with tempfile.TemporaryDirectory() as td:
     # One+ case: internal eMMC is mmcblk0, SD card inserted as mmcblk1
-    sr, dr = fake_tree(td, [('mmcblk0p4','splash',8000,'MMC',0),
-                            ('mmcblk0p5','recoverysplash',8000,'MMC',0),
+    sr, dr = fake_tree(td, [('mmcblk0p4','splash',8192,'MMC',0),
+                            ('mmcblk0p5','recoverysplash',8192,'MMC',0),
                             ('mmcblk1p1',None,60000000,'SD',1)])
     r = detect(sr,dr)
     check('detect PARTNAME splash on mmcblk0p4', r.returncode==0 and r.stdout.strip().endswith('/mmcblk0p4'))
 with tempfile.TemporaryDirectory() as td:
-    # no PARTNAME: fallback picks eMMC p4, never SD p4
-    sr, dr = fake_tree(td, [('mmcblk1p4',None,8000,'MMC',0),
-                            ('mmcblk2p4',None,8000,'SD',1)])
+    # no PARTNAME: partition-number fallback must refuse
+    sr, dr = fake_tree(td, [('mmcblk1p4',None,8192,'MMC',0),
+                            ('mmcblk2p4',None,8192,'SD',1)])
     r = detect(sr,dr)
-    check('detect fallback eMMC p4 not SD', r.returncode==0 and r.stdout.strip().endswith('/mmcblk1p4'))
+    check('detect refuses partition-number fallback', r.returncode!=0)
 with tempfile.TemporaryDirectory() as td:
-    # only SD p4 -> refuse
-    sr, dr = fake_tree(td, [('mmcblk0p4',None,8000,'SD',1)])
+    # GPT splash on SD must refuse
+    sr, dr = fake_tree(td, [('mmcblk0p4','splash',8192,'SD',1)])
     r = detect(sr,dr)
-    check('detect refuses SD-only p4', r.returncode!=0)
+    check('detect refuses GPT splash on SD', r.returncode!=0)
 with tempfile.TemporaryDirectory() as td:
-    # by-partlabel symlink wins
+    # wrong size GPT splash must refuse
     sr, dr = fake_tree(td, [('mmcblk0p4','splash',8000,'MMC',0)])
+    r = detect(sr,dr)
+    check('detect refuses wrong-size GPT splash', r.returncode!=0)
+with tempfile.TemporaryDirectory() as td:
+    # model check: One+ accepted, other model refused
+    sr, dr = fake_tree(td, [('mmcblk0p4','splash',8192,'MMC',0)])
+    modelroot=os.path.join(td,'root'); os.makedirs(os.path.join(modelroot,'proc/device-tree'))
+    open(os.path.join(modelroot,'proc/device-tree/model'),'wb').write(b'Akai MPC One+\0')
+    r=subprocess.run([BIN,'--detect',sr,dr,modelroot],capture_output=True,text=True)
+    check('model MPC One+ accepted', r.returncode==0 and r.stdout.strip().endswith('/mmcblk0p4'))
+    open(os.path.join(modelroot,'proc/device-tree/model'),'wb').write(b'Akai MPC Live II\0')
+    r=subprocess.run([BIN,'--detect',sr,dr,modelroot],capture_output=True,text=True)
+    check('model other MPC refused', r.returncode!=0 and 'MPC One+ not identified' in r.stdout)
+with tempfile.TemporaryDirectory() as td:
+    # by-partlabel alone is not trusted without GPT PARTNAME
+    sr, dr = fake_tree(td, [('mmcblk0p4',None,8192,'MMC',0)])
     os.makedirs(os.path.join(dr,'disk/by-partlabel'))
     os.symlink('../../mmcblk0p4', os.path.join(dr,'disk/by-partlabel/splash'))
     r = detect(sr,dr)
-    check('detect by-partlabel symlink', r.returncode==0 and 'by-partlabel/splash' in r.stdout)
+    check('detect refuses by-partlabel without GPT name', r.returncode!=0)
 with tempfile.TemporaryDirectory() as td:
     # nothing there -> clean failure
     sr, dr = fake_tree(td, [('mmcblk0p1','uboot',4096,'MMC',0)])
@@ -265,13 +281,13 @@ with tempfile.TemporaryDirectory() as td:
     check('default wallpaper decodes in app', r.returncode==0 and '1280x800' in r.stdout)
 check('default wallpaper preselected on start',
       'UNDERDOG-default.jpg' in src_c and 'select_card_file(0)' in src_c)
-check('picker counter in UI', 'FROM CARD %d/%d' in src_c and 'image %d of %d' in src_c)
+check('picker counter in UI', 'FROM SD / USB CARD' in src_c and 'image %d of %d' in src_c)
 
 lj = json.load(open(os.path.join(ROOT, 'launcher.json')))
 check('launcher.json fields', lj['name'] == 'SPLASH LAB' and lj['file32'] == 'splash-lab.sh' and lj['file64'] == 'splash-lab.sh')
 sh = open(os.path.join(ROOT, 'splash-lab.sh')).read()
 check('wrapper copies to /tmp + chmod + stops/restarts MPC', '/tmp/splash-lab-run' in sh and 'chmod 755' in sh and 'systemctl stop acvs.service' in sh and 'systemctl start acvs.service' in sh)
-check('gorilla button.png 256x256', open(os.path.join(ROOT,'button.png'),'rb').read(24)[16:24] == (256).to_bytes(4,'big')+(256).to_bytes(4,'big'))
+check('button.png 256x256', open(os.path.join(ROOT,'button.png'),'rb').read(24)[16:24] == (256).to_bytes(4,'big')+(256).to_bytes(4,'big'))
 check('button.png == assets/icon.png', open(os.path.join(ROOT,'button.png'),'rb').read() == open(os.path.join(ROOT,'assets/icon.png'),'rb').read())
 from PIL import Image as _Im
 _ic = _Im.open(os.path.join(ROOT,'button.png')).convert('RGB')
@@ -285,7 +301,7 @@ check('screen asset size', os.path.getsize(os.path.join(ROOT, 'assets/screen.bgr
 layout = json.load(open(os.path.join(ROOT, 'assets/layout.json')))
 check('backup/write boxes disjoint', layout['hit']['backup'][3] <= layout['hit']['write'][1])
 
-zpath = os.path.join(ROOT, 'dist/underdog-splash-lab-launcher-0.2.5.zip')
+zpath = os.path.join(ROOT, 'dist/underdog-splash-lab-launcher-0.3.1.zip')
 if os.path.exists(zpath):
     z = zipfile.ZipFile(zpath)
     names = z.namelist()
@@ -293,7 +309,7 @@ if os.path.exists(zpath):
     check('zip one folder + launcher.json', all(n.startswith('splash-lab/') for n in names)
           and 'splash-lab/launcher.json' in names)
     check('zip has both binaries+assets', all(('splash-lab/' + f) in names for f in
-          ['splash-lab.sh', 'button.png', 'splash-lab-arm32', 'splash-lab-arm64', 'assets/screen.bgra', 'assets/font.raw', 'assets/gorilla.rgba', 'assets/text_underdog.rgba', 'assets/text_splashlab.rgba', 'INSTALL.txt', 'rotation.txt', 'touch_rotation.txt', 'UNDERDOG-default.jpg']))
+          ['splash-lab.sh', 'button.png', 'splash-lab-arm32', 'splash-lab-arm64', 'assets/screen.bgra', 'assets/font.raw', 'assets/gorilla.rgba', 'assets/text_underdog.rgba', 'assets/text_splashlab.rgba', 'INSTALL.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'rotation.txt', 'touch_rotation.txt', 'UNDERDOG-default.jpg']))
 else:
     check('zip exists', False)
 
