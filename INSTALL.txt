@@ -1,0 +1,45 @@
+UNDERDOG SPLASH LAB 0.2.5 — stage 2 (backup + write + restore)
+Requires MPC OS 3.11 or later.
+
+IMPORTANT: keep your existing backup! If you already made a backup with
+stage 1, copy the backup/ folder from the old splash-lab folder into the
+new one (or just make a fresh backup in the app before writing).
+
+1. Unzip. You get one folder: splash-lab
+2. Delete the old splash-lab folder from Launchers on your SD/USB card
+   (keep backup/ as above), copy the new splash-lab folder into
+   Launchers/ at the top of the card:
+   Launchers/splash-lab/launcher.json
+   Your own wallpapers: PNG/JPG/GIF/TIFF/TGA/BMP/QOI/ICO/PCX/PPM/PGM/PBM/
+   PSD/HDR/PIC files loose in Launchers/splash-lab/ or a subfolder of it
+   (1280x800 best; any size is fill-cropped, never stretched).
+3. On the MPC: Menu > Preferences > Enhancements.
+   Turn on Enable Enhancements and Launchers, accept the warning.
+4. SAVE YOUR PROJECT first. Open the Mode menu, last page (Launchers),
+   tap SPLASH LAB (gorilla tile). The MPC app closes, Splash Lab opens.
+5. If "Backup found on card" - WRITE is unlocked. Otherwise tap
+   BACKUP ORIGINAL and wait for "BACKUP OK - verified" (4,194,304 bytes).
+6. Pick artwork: GORILLA / TEXT ONLY / FROM SD-USB CARD. The generated
+   default wallpaper UNDERDOG-default.jpg is already selected on start. The button shows
+   how many images were found; tap FROM CARD for the first, tap again for
+   the next image (left side of the button = previous). Sticker/status
+   show e.g. "FROM CARD 2/7" and the file name. Adjust BG / TEXT /
+   POSITION / SCALE under the preview.
+7. ROTATION CHECK: tap the preview - you see your original backup decoded
+   at the current rotation (270 CW, correct on MPC One+). Upright =
+   correct. Upside down = tap ROTATION (90 CW) and check again. Tap preview again to go back
+   to the new splash.
+8. WRITE SPLASH, then TAP AGAIN TO WRITE to confirm. Wait for
+   "WRITE OK - verified". EXIT TO MPC, then restart the MPC to see the
+   new splash at power-on.
+9. RESTORE ORIGINAL (tap twice) writes the original back, verified.
+
+Recovery splash is never touched. If anything looks wrong, RESTORE
+ORIGINAL brings the factory splash back. Send splash-lab.log if stuck.
+
+UNINSTALL: Splash Lab overwrites the MPC boot splash. Deleting the
+splash-lab folder does NOT restore the original. Run RESTORE ORIGINAL in
+the app first, then delete the folder. Keep backup/ until sure.
+
+Tested build: splash-lab-arm32 on MPC One+ (Gen 1). The arm64 (Gen 2)
+build is included but not yet hardware-tested.
